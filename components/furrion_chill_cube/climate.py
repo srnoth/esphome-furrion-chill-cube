@@ -133,6 +133,9 @@ CONF_APPROACH_LEAD_OFF = "approach_lead_off"
 # trailing 3-min compressor-free slope captured when the approach hold fires. Configure the
 # DERATED gain (0.75 × k_d≈20 ⇒ 15).
 CONF_CROSSING_PRELOAD_KD = "crossing_preload_kd"
+# Heat landing (2026-11-26): per-gear lead times to leave a heat gear by predicted time-to-crossing
+# on a fast rise toward the heat setpoint. Unset = off (bit-identical).
+CONF_HEAT_LANDING_LEADS = "heat_landing_leads"
 
 
 def validate_mode_switch_temp_offset(value):
@@ -580,6 +583,16 @@ CONFIG_SCHEMA = cv.All(
             cv.Optional(CONF_CROSSING_PRELOAD_KD, default=0.0): cv.float_range(
                 min=0.0, max=60.0
             ),
+            # Heat landing (default unset = OFF = bit-identical). List of lead times, first entry =
+            # leave gear 1 (→ idle), second = leave gear 2, ...; higher gears reuse the last entry.
+            # On a real recovery rise (room ≥ 0.6 C above its ~60-min trough, rising > 0.05 C/min)
+            # each heat gear steps down once the predicted crossing (distance / 3-min drift) is within
+            # its lead, so the unit's minutes-long wind-down ends at the setpoint instead of after it.
+            # While landing: no heat upshift, no idle re-engage, heat integral frozen; released when
+            # the room reaches the band, the rise stalls (< 0.02 C/min), on a user change or at 20 min.
+            cv.Optional(CONF_HEAT_LANDING_LEADS): cv.All(
+                cv.ensure_list(cv.positive_time_period_milliseconds), cv.Length(min=1, max=7)
+            ),
             # Diagnostic sensors (optional)
             cv.Optional(CONF_HEAT_GEAR): sensor.sensor_schema(
                 accuracy_decimals=0,
@@ -793,6 +806,8 @@ async def to_code(config):
     if CONF_APPROACH_LEAD_OFF in config:
         cg.add(var.set_approach_lead_off_ms(config[CONF_APPROACH_LEAD_OFF].total_milliseconds))
     cg.add(var.set_crossing_preload_kd(config[CONF_CROSSING_PRELOAD_KD]))
+    for i, lead in enumerate(config.get(CONF_HEAT_LANDING_LEADS, [])):
+        cg.add(var.set_heat_landing_lead_ms(i + 1, lead.total_milliseconds))
     if CONF_VENT_FAN in config:
         fan = await cg.get_variable(config[CONF_VENT_FAN])
         cg.add(var.set_vent_fan_sensor(fan))

@@ -199,6 +199,16 @@ static const float ADAPT_DECAY_TAU_MIN = 180.0f; // idle memory-fade; hours, not
 // hard-cap the hold at 3× lead (drift overestimated).
 static const float APPROACH_DRIFT_MIN_CPM = 0.02f;
 static const uint32_t APPROACH_RETRY_MS = 600000;  // 10 min
+// Heat landing (2026-11-26, see set_heat_landing_lead_ms). Fires only on a real recovery: the room
+// has risen HEAT_LANDING_ARM_RISE_C above its ~60-min trough (half the approach arming — a 4 °F
+// raise must arm well before the crossing; quantization noise caps ~±0.2 °C) and is rising faster
+// than HEAT_LANDING_DRIFT_MIN_CPM (≈0.09 °F/min; steady gear-1 hunts sit below it). Released when
+// the rise falls to HEAT_LANDING_STALL_CPM (≈0.036 °F/min — stalled short: the ladder takes over)
+// or after HEAT_LANDING_MAX_MS.
+static constexpr float HEAT_LANDING_ARM_RISE_C = 0.6f;
+static constexpr float HEAT_LANDING_DRIFT_MIN_CPM = 0.05f;
+static constexpr float HEAT_LANDING_STALL_CPM = 0.02f;
+static const uint32_t HEAT_LANDING_MAX_MS = 1200000;  // 20 min
 // Crossing-preload guards (bug-check 2026-08-10; re-derived for engagement sampling 2026-08-14).
 // DRIFT_CAP: the 3-min drift window can catch a door/cooking transient on the sampled pass —
 // uncapped, 0.25 °C/min × kd 15 pegs the bias at the full ±2.0 authority clamp on a mild day
@@ -1790,7 +1800,8 @@ float FurrionChillCube::adaptive_heat_eff_diff_(float real_diff, uint32_t now, u
   }
   bool raise_frozen = (raise_freeze_h_at_ != 0);
   // approach_hold_heat_: mirror of the cool approach freeze (gear 1 deliberately above SP).
-  bool freeze = kickstart_active_() || block_up || approach_hold_heat_ ||
+  // heat_landing_active_: the landing holds a deliberately low gear below SP — not a load signal.
+  bool freeze = kickstart_active_() || block_up || approach_hold_heat_ || heat_landing_active_ ||
                 raise_frozen;  // no fan-edge freeze (no heat fan feedforward)
 
   if (idle) {
@@ -2488,6 +2499,7 @@ void FurrionChillCube::force_off_for_mode_switch_(uint32_t now) {
   approach_hold_cool_ = false;
   approach_hold_heat_ = false;
   approach_hold_from_off_ = false;
+  heat_landing_active_ = false;
   approach_entry_drift_cpm_ = NAN;
   approach_entry_drift_at_ = 0;
   approach_abort_at_ = 0;   // stale retry cooldowns don't survive a mode switch
@@ -2633,6 +2645,7 @@ void FurrionChillCube::suspend_teardown_(uint32_t now) {
   approach_hold_cool_ = false;
   approach_hold_heat_ = false;
   approach_hold_from_off_ = false;
+  heat_landing_active_ = false;
   approach_entry_drift_cpm_ = NAN;
   approach_entry_drift_at_ = 0;
   maneuver_phase_ = ManeuverPhase::IDLE;
@@ -2876,6 +2889,7 @@ void FurrionChillCube::run_gear_controller_() {
                parked ? "parked" : "cleared");
     if (!parked) bias_h_ = 0.0f;
     last_committed_heat_target_c_ = NAN; approach_hold_heat_ = false; raise_freeze_h_at_ = 0;
+    heat_landing_active_ = false;
     stall_below_since_h_ = 0; stall_logged_h_ = false;  // stall dwell dies with the episode
   }
   // Fifth stamp-clear site (round 5): a HEAT_COOL deadband wipe (user_off false) zeroes the
@@ -2961,6 +2975,7 @@ bool FurrionChillCube::check_failsafe_(uint32_t now, float room) {
     bias_parked_at_ = 0;                  // parked bias dies too (failsafe = hands off, learn fresh)
     approach_hold_cool_ = false;          // approach holds die with them (failsafe = hands off)
     approach_hold_heat_ = false;
+    heat_landing_active_ = false;
     approach_entry_drift_cpm_ = NAN;
     approach_entry_drift_at_ = 0;
     approach_hold_from_off_ = false;
@@ -3379,6 +3394,25 @@ float FurrionChillCube::arm_fall_c_(uint32_t now) {
   return peak - inside_temp_c_;
 }
 
+// Heat landing (2026-11-26) — the stop-side counterpart of the approach (OPTIMUM STOP). Walks the
+// gear down while the predicted crossing is inside each gear's lead: a 3-min-old 0.35 C/min rise at
+// diff -2.0 (5.7 min) with leads 2.5/4.5/7 min leaves gear 3 for gear 2. The rate the decision sees
+// lags the unit's response, so the walk can take two steps in one pass — that is the intent (the
+// unit could not have wound down faster anyway). No hold timers on the way down (none on downshifts).
+int FurrionChillCube::heat_landing_gear_(int gear, float diff, uint32_t now) {
+  if (heat_landing_n_ == 0 || gear < 1) return gear;
+  if (kickstart_active_()) return gear;              // OFF-entry clamp owns the wire
+  if (!(diff < -ADAPT_DEADBAND_C)) return gear;      // in/above the band: the normal stop owns it
+  bool drift_fresh = (last_temp_update_ != 0) && (now - last_temp_update_ <= DRIFT_STALE_MS);
+  if (!drift_fresh || !(room_drift_cpm_ > HEAT_LANDING_DRIFT_MIN_CPM)) return gear;
+  // Real recovery only (first step): a steady hunt never builds this displacement. NAN fails closed.
+  if (!heat_landing_active_ && !(arm_rise_c_(now) >= HEAT_LANDING_ARM_RISE_C)) return gear;
+  float ms_to_cross = (-diff) / room_drift_cpm_ * 60000.0f;
+  int g = gear;
+  while (g >= 1 && ms_to_cross <= (float) heat_landing_lead_(g)) g--;
+  return g;
+}
+
 // Approach-side predictive re-engagement — standard name: OPTIMUM START (optimal start/stop
 // recovery, classic building-automation technique: measure the drift rate, predict time-to-
 // setpoint, start the equipment early enough to arrive at equilibrium).
@@ -3655,6 +3689,22 @@ bool FurrionChillCube::run_heat_mode_(float room, uint32_t now, bool user_input,
       }
     }
 
+    // Heat landing maintenance (2026-11-26) — release before this pass's selection, so a released
+    // landing hands the ladder its normal upshift / re-engage paths in the same pass.
+    if (heat_landing_active_) {
+      bool drift_fresh = (last_temp_update_ != 0) && (now - last_temp_update_ <= DRIFT_STALE_MS);
+      const char *why = nullptr;
+      if (gear < 0) why = "unit off";
+      else if (user_input) why = "user change";
+      else if (!(diff < -ADAPT_DEADBAND_C)) why = "reached the setpoint band";
+      else if (!drift_fresh || !(room_drift_cpm_ > HEAT_LANDING_STALL_CPM)) why = "rise stalled short of the setpoint";
+      else if ((now - heat_landing_at_) >= HEAT_LANDING_MAX_MS) why = "time cap";
+      if (why != nullptr) {
+        heat_landing_active_ = false;
+        ESP_LOGI(TAG, "Landing (heat): released — %s (diff %.2f, drift %.3f C/min)", why, diff, room_drift_cpm_);
+      }
+    }
+
     // Generalized N-gear selection (sign-mirror of cool: diff negative = cold = higher heat gear).
     // M = highest configured heat gear. Grid trips come from heat_up_[]/heat_dn_[]; the 0↔1 boundary +
     // idle are the pinned H_UP_01/H_DN_10/H_IDLE.
@@ -3734,7 +3784,8 @@ bool FurrionChillCube::run_heat_mode_(float room, uint32_t now, bool user_input,
         // restored idle at/above SP−deadband stays a no-op). ⚠️ winter-unvalidated.
         if (last_gear_change_ == 0) {
           new_gear = pick_from_below(pick_basis);
-        } else if (can_upshift_to(1) && eff_diff < H_UP_01) {
+        } else if (can_upshift_to(1) && eff_diff < H_UP_01 && !heat_landing_active_) {
+          // (Not during a heat landing: the early stop leaves the room below the start pin on purpose.)
           // Re-engage 0→1 on eff_diff (real − bias_h_), not real diff — mirror of cool iter-1 #2
           // (2026-07-20): the integral shifts the WHOLE heat ladder together, start pin included, so a
           // cold-night bias raises the cycle's floor instead of inverting gear 1's band. The 0→-1
@@ -3793,7 +3844,7 @@ bool FurrionChillCube::run_heat_mode_(float room, uint32_t now, bool user_input,
         // Active gears 1..M: upshift on the rate-gated up_diff (colder crosses heat_up_[gear]);
         // every downshift, the 1→0 stop included, on eff_diff. Downshift trip = heat_stop_ (gear 1)
         // else heat_dn_[gear-1].
-        if (gear < M && can_upshift_to(gear + 1) && up_diff < heat_up_[gear] &&
+        if (gear < M && can_upshift_to(gear + 1) && up_diff < heat_up_[gear] && !heat_landing_active_ &&
             !(approach_hold_heat_ &&
               (gear == 1 || (approach_hold_from_off_ && gear == heat_cold_start_floor_)))) {
           // Upshift suppressed during a hold — sign-mirror of the cool pin (see run_cool_mode_).
@@ -3811,6 +3862,20 @@ bool FurrionChillCube::run_heat_mode_(float room, uint32_t now, bool user_input,
               !(approach_hold_heat_ &&
                 (gear == 1 || (approach_hold_from_off_ && gear == heat_cold_start_floor_))))
             new_gear = gear - 1;
+        }
+        // Heat landing (2026-11-26): on a fast rise, step down by predicted time-to-crossing so the
+        // unit's slow wind-down finishes by the setpoint. Only ever lowers this pass's pick.
+        if (!approach_hold_heat_) {
+          int land = heat_landing_gear_(gear, diff, now);
+          if (land < new_gear) {
+            if (!heat_landing_active_) {
+              heat_landing_active_ = true;
+              heat_landing_at_ = (now != 0) ? now : 1;
+            }
+            ESP_LOGI(TAG, "Landing (heat): crossing in %.1f min (diff %.2f, drift %.3f C/min) — gear %d -> %d",
+                     (-diff) / room_drift_cpm_, diff, room_drift_cpm_, gear, land);
+            new_gear = land;
+          }
         }
       }
     }
@@ -3968,6 +4033,7 @@ bool FurrionChillCube::run_cool_mode_(float room, uint32_t now, bool user_input,
   last_committed_heat_target_c_ = NAN;  // heat SP-transition state dies with its bias
   raise_freeze_h_at_ = 0;
   approach_hold_heat_ = false;
+  heat_landing_active_ = false;
 
   // Pinned ladder trips (start/stop/idle). The grid trips (gear n↔n+1) are read directly from
   // cool_up_[]/cool_dn_[] (built from spacing in build_ladders_()) by the generalized selection below.
@@ -4666,6 +4732,7 @@ void FurrionChillCube::publish_debug_state_(float diff) {
     else if (!script && this->mode == climate::CLIMATE_MODE_OFF) sub = "off";
     else if (aux_blocking_)                                  sub = "aux_heat";
     else if (approach_hold_cool_ || approach_hold_heat_)     sub = "approach";
+    else if (heat_landing_active_)                           sub = "landing";
     else if (maneuver_phase_ != ManeuverPhase::IDLE)         sub = "maneuver";
     else if (active_ir_mode_ == climate::CLIMATE_MODE_OFF)   sub = "unit_off";
     else if (g <= 0)                                         sub = "idle";
@@ -4719,6 +4786,7 @@ void FurrionChillCube::set_test_mode(bool t) {
     approach_hold_cool_ = false;
     approach_hold_heat_ = false;
     approach_hold_from_off_ = false;
+    heat_landing_active_ = false;
     approach_entry_drift_cpm_ = NAN;
     approach_entry_drift_at_ = 0;
     clear_mode_latch_();           // a HEAT_COOL changeover latch never survives into a bench session
@@ -4749,6 +4817,7 @@ void FurrionChillCube::test_frame(int mode, int setpoint_c, int cs, int fan) {
   approach_hold_cool_ = false;
   approach_hold_heat_ = false;
   approach_hold_from_off_ = false;
+  heat_landing_active_ = false;
   approach_entry_drift_cpm_ = NAN;
   approach_entry_drift_at_ = 0;
   failsafe_active_ = false;
@@ -4815,6 +4884,7 @@ void FurrionChillCube::enter_script_mode_() {
   approach_hold_cool_ = false;
   approach_hold_heat_ = false;
   approach_hold_from_off_ = false;
+  heat_landing_active_ = false;
   approach_entry_drift_cpm_ = NAN;
   approach_entry_drift_at_ = 0;
   stall_above_since_c_ = 0;              // stale stall stamps must not fire on the first pass after exit

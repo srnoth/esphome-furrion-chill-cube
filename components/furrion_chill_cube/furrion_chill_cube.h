@@ -170,6 +170,20 @@ class FurrionChillCube : public climate::Climate, public Component {
   // bit-identical).
   void set_crossing_preload_kd(float kd) { crossing_preload_kd_ = kd; }
 
+  // Heat landing (2026-11-26). Lead time to leave each heat gear on a fast rise toward the heat
+  // setpoint: gear n steps down when the predicted crossing (distance ÷ 3-min drift) is within
+  // lead[n]. The ladder's trips are distances, but this unit needs minutes to wind down (≈1 min
+  // before the amps move, ≈3 min to settle a step) and the room keeps rising ≈1.5 min of its
+  // approach rate after the stop — a 0.6–1.1 °F/min morning recovery used to cascade 3→2→1→0 in
+  // the last ~2.5 min and overshoot by 0.7–1.8 °F. Gears above the last configured index use the
+  // last lead. No leads (default) = feature off, bit-identical.
+  void set_heat_landing_lead_ms(int gear, uint32_t ms) {
+    if (gear >= 1 && gear < MAX_GEARS) {
+      heat_landing_lead_ms_[gear] = ms;
+      if (gear > heat_landing_n_) heat_landing_n_ = gear;
+    }
+  }
+
   // ── Unit power / load shed / display-off (2026-11-09) ─────────────────────────
   // Three optional binary inputs (normally imported from HA). Each one left out = that feature off.
   //   load_shed ON  → a running unit (any gear incl. idle) goes FAN_ONLY at load_shed_fan: compressor
@@ -377,6 +391,13 @@ class FurrionChillCube : public climate::Climate, public Component {
   // delta (0 on no-op); the call site patches eff_diff with the delta — or with the FULL live
   // bias when the pass's eff was computed bias-blind under the just-released freeze.
   float apply_crossing_preload_(bool is_heat, uint32_t now, bool freeze_intact);
+  // Heat landing: the gear the landing wants this pass (≤ gear), or gear itself when it doesn't
+  // apply (feature off, not rising, not below the band, no real recovery, a clamp in flight).
+  int heat_landing_gear_(int gear, float diff, uint32_t now);
+  uint32_t heat_landing_lead_(int gear) const {
+    if (heat_landing_n_ == 0 || gear < 1) return 0;
+    return heat_landing_lead_ms_[gear <= heat_landing_n_ ? gear : heat_landing_n_];
+  }
   // Effective OFF-entry lead: the override when set, else the shared lead.
   uint32_t approach_off_lead_ms_() const {
     return approach_lead_off_ms_ != 0 ? approach_lead_off_ms_ : approach_lead_ms_;
@@ -849,6 +870,13 @@ class FurrionChillCube : public climate::Climate, public Component {
   float crossing_preload_kd_{0.0f};      // handover bias-floor gain (min); 0 = disabled (default)
   bool approach_hold_cool_{false};       // gear-1 early-engagement hold active (cool approach)
   bool approach_hold_heat_{false};       // mirror (heat approach) — ⚠️ winter-unvalidated
+  // Heat landing state (see set_heat_landing_lead_ms). Active from the first landing step until
+  // the room reaches the band, the rise stalls, the time cap, a user change or the unit going OFF.
+  // While active: no heat upshift, no idle 0→1 re-engage, heat integral frozen.
+  uint32_t heat_landing_lead_ms_[MAX_GEARS] = {0};   // [n] = lead to leave gear n (index 0 unused)
+  int heat_landing_n_{0};                            // highest configured index (0 = feature off)
+  bool heat_landing_active_{false};
+  uint32_t heat_landing_at_{0};                      // first landing step (cached-now ms)
   // Atomic clamp commitment (Stephen 2026-08-06): true while the active hold was OFF-fired. Such a
   // hold IS its OFF-entry clamp — it lives exactly as long as the maneuver (no maintenance exits)
   // and releases without a retry cooldown when the clamp ends. Always freshly written by both

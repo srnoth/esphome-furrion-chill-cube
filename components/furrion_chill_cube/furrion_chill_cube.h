@@ -585,7 +585,7 @@ class FurrionChillCube : public climate::Climate, public Component {
   int cool_gear_{-1};
   ActiveMode last_active_mode_{MODE_NONE};
   int current_cs_{22};
-  int furrion_setpoint_c_{22}; // Dynamic Furrion setpoint in °C anchor (16-30). Updated
+  int furrion_setpoint_c_{22}; // Dynamic Furrion setpoint in °C anchor (16-30; F-protocol heat 15-30). Updated
                                // IMMEDIATELY on a target change (even mid-debounce) so
                                // compute_gear_cs_() always anchors to the live target.
   int last_tx_setpoint_c_{22}; // Last °C setpoint actually transmitted. Baseline for sp_changed
@@ -672,8 +672,9 @@ class FurrionChillCube : public climate::Climate, public Component {
   // Target encoding (F vs C) — configurable via YAML, default Fahrenheit.
   // Selects whether transmit_mode_command_() encodes the target temperature
   // byte using the Toshiba RAC-PT1411HWRU F-protocol (60–86 °F) or
-  // C-protocol (16–30 °C). Does NOT affect gear-CS math, which still
-  // anchors on furrion_setpoint_c_ (the °C-rounded HA target).
+  // C-protocol (16–30 °C). Gear-CS math anchors on furrion_setpoint_c_ in both:
+  // the °C-rounded target, except F-protocol heat = the unit's floored 0.5 °C
+  // setpoint (compute_setpoint_c_; 15 at ≤60°F).
   bool use_fahrenheit_{true};
 
   // ── Configurable gear ladders + transition quirks (populated by codegen) ─────

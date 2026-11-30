@@ -511,10 +511,10 @@ CONFIG_SCHEMA = cv.All(
             # false          = Celsius (RAC-PT1411HWRU C-protocol, 16-30°C,
             #   unit panel displays °C).
             # NOTE: This only affects the on-the-wire target byte and what the
-            # unit's own display shows — gear-CS math is unchanged because it
-            # anchors on the °C-rounded HA target (furrion_setpoint_c_), which
-            # tracks the unit's internal target regardless of the F/C protocol
-            # used to transmit it.
+            # unit's own display shows. Gear-CS math anchors on the unit's
+            # internal target (furrion_setpoint_c_): the °C-rounded HA target,
+            # except F-protocol heat = the unit's floored 0.5 °C setpoint
+            # (15 at ≤60°F), see compute_setpoint_c_().
             cv.Optional(CONF_USE_FAHRENHEIT, default=True): cv.boolean,
             # Bench test harness: when true, loop() is inert and the unit is driven only by the
             # test_* hooks (from a YAML sequencer). Production controller suspended. Default false.

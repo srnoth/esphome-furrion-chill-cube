@@ -1,7 +1,7 @@
 // Regression test for the table-driven CS math and the auto-built ladder.
 // 2026-07-09 (Phase C): build_ladders_ reproduces the old hardcoded C_*/H_* constants.
 // 2026-11-30: CS math contract = unit setpoint anchor + gear offset at every setpoint (the
-// 15-30 group-boundary shift was removed), F-protocol heat anchor floor = 15 at ≤60°F.
+// 15-30 group-boundary shift was removed); F-protocol heat anchor = floor(Midea F→C table).
 //
 // Build: g++ -std=c++17 -O2 -o tests/config_reproduction_test tests/config_reproduction_test.cpp && ./tests/config_reproduction_test
 #include <cstdio>
@@ -21,7 +21,7 @@ static const float OLD_H_DN_10=-0.15f, OLD_H_DN_21=-0.55f, OLD_H_DN_32=-1.10f, O
 // ============================================================
 // CS math (2026-11-30 contract): CS = unit setpoint anchor + gear offset at EVERY setpoint.
 // The Phase C 15-30 group-boundary shift (and the old cool_cs_/heat-clamp it reproduced) was
-// removed: it moved g1/g2/g3 to 19/18/15 at every heat SP 60-63°F (g1 +2..+4 °C over the unit's
+// removed: it moved g1/g2/g3 to 19/18/15 at every heat SP 60-63°F (g1 +2..+3 °C over the unit's
 // setpoint → no start). Mirrors of compute_setpoint_c_() and gear_cs_with_clamp_().
 // ============================================================
 static const int MAX_GEARS = 8;
@@ -42,8 +42,9 @@ static int compute_setpoint_c(float target_c, bool is_heat, bool use_f) {
   if (is_heat && use_f) {
     int tf = (int) roundf(target_c * 1.8f + 32.0f);
     tf = std::max(60, std::min(86, tf));
-    int half_c = (int) roundf((tf - 32) / 1.8f * 2.0f);
-    return half_c / 2;
+    static const uint8_t T[] = {32,33,34,35,36,37,38,39,40,41,42,43,44, 46,47,48,49,50,51,52,53,54, 56,57,58,59,60};
+    static_assert(sizeof(T) == 27, "60-86F");
+    return T[tf - 60] / 2;
   }
   return std::max(16, std::min(30, rounded));
 }
@@ -59,10 +60,11 @@ static void build_ladders(float cs, float ch, float hs, float hh) {
 }
 
 int main() {
-  // --- 1. Setpoint anchor: F-protocol heat floor is the unit's own 60°F anchor (15), not 16 ---
+  // --- 1. Setpoint anchor: F-protocol heat = floor of Midea's F→C table (60°F = 16.0, 62°F = 17.0) ---
   struct { float f; int heat_f; } anchors[] = {
-    {40,15},{50,15},{59,15},{60,15},{61,16},{62,16},{63,17},{64,18},{65,18},{66,19},
-    {67,19},{68,20},{69,20},{70,21},{85,29},{86,30},{90,30}};
+    {40,16},{50,16},{59,16},{60,16},{61,16},{62,17},{63,17},{64,18},{65,18},{66,19},
+    {67,19},{68,20},{69,20},{70,21},{71,21},{72,22},{73,23},{74,23},{80,26},{81,27},
+    {82,28},{83,28},{85,29},{86,30},{90,30}};
   for (auto &a : anchors) {
     // HA can hand the target as the exact conversion or ESPHome's 0.5 °C-stepped value
     for (float tc : {f2c(a.f), roundf(f2c(a.f) * 2.0f) / 2.0f}) {
@@ -84,13 +86,17 @@ int main() {
       CHECK(new_gear_cs(false, g, sp) - sp == cool_off[g], "cool g%d sp=%d delta %d != %d",
             g, sp, new_gear_cs(false, g, sp) - sp, cool_off[g]);
   }
-  // The 11-06/07 setback case: 60°F heat → g1/g2/g3 = 16/15/12 (was 19/18/15)
+  // The 11-06/07 setback case: 60°F heat → g1/g2/g3 = 17/16/13 (was 19/18/15)
   {
     int sp = compute_setpoint_c(f2c(60), true, true);
-    CHECK(new_gear_cs(true,1,sp)==16 && new_gear_cs(true,2,sp)==15 && new_gear_cs(true,3,sp)==12,
+    CHECK(new_gear_cs(true,1,sp)==17 && new_gear_cs(true,2,sp)==16 && new_gear_cs(true,3,sp)==13,
           "60F heat ladder %d/%d/%d", new_gear_cs(true,1,sp), new_gear_cs(true,2,sp), new_gear_cs(true,3,sp));
-    CHECK(gear_cs_with_clamp(true, -3, sp) == 12, "60F heat OFF->1 via(-3) = %d", gear_cs_with_clamp(true,-3,sp));
+    CHECK(gear_cs_with_clamp(true, -3, sp) == 13, "60F heat OFF->1 via(-3) = %d", gear_cs_with_clamp(true,-3,sp));
   }
+  // Table == arithmetic half-°C at 64-86°F (the range the 2026-10-16 heat anchor was verified in)
+  for (int f = 64; f <= 86; f++)
+    CHECK(compute_setpoint_c(f2c(f), true, true) == (int) roundf((f - 32) / 1.8f * 2.0f) / 2,
+          "table vs arithmetic differ at %dF", f);
   // 6-bit CS field: extreme validated offsets (±15) at the anchor range edges stay in 0..63
   CHECK(gear_cs_with_clamp(true, -15, 15) >= 0 && gear_cs_with_clamp(false, 15, 30) <= 63, "CS outside 6-bit field");
 

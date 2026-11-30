@@ -739,7 +739,7 @@ void FurrionChillCube::transmit_cs_update_() {
   // out-of-nominal-range values and treats them as stronger signals in
   // the same direction (tested on similar Midea units up to 55-95°F).
   // Every CS is setpoint + gear offset with no range shift (2026-11-30): e.g. heat g3 /
-  // OFF→1 via at the F-protocol 60°F anchor (15) = CS 12, cool idle at 16 = CS 11, heat
+  // OFF→1 via at the 60°F anchor (16) = CS 13, cool idle at 16 = CS 11, heat
   // idle at 30 = CS 35 — all transmitted unmodified (offsets ±15 keep CS in 0..45 < 64).
   message[2] = (uint8_t)current_cs_;
 
@@ -1862,12 +1862,20 @@ int FurrionChillCube::compute_setpoint_c_(bool is_heat) {
     // cool sweep 2026-05-17). Same °F derivation as the wire byte in transmit_mode_command_().
     int tf = (int) roundf(target_c * 1.8f + 32.0f);
     tf = std::max(FURRION_MIN_TEMP_F, std::min(FURRION_MAX_TEMP_F, tf));
-    int half_c = (int) roundf((tf - 32) / 1.8f * 2.0f);   // unit setpoint in 0.5 °C steps
-    // floor (positive). tf is already clamped to the unit's F range, so this is already the
-    // unit's own heat anchor: 60–86°F → 15–30. NOT re-clamped to FURRION_MIN_TEMP_C (16, the
-    // C-protocol floor): the F floor 60°F is held as 15.5 °C and heats as 15, so below-floor
-    // (extended) targets anchor on 15 in F mode. Re-clamping to 16 put every heat CS 1 °C
-    // above the unit's setpoint at ≤60°F (2026-11-30).
+    // The unit's 0.5 °C setpoint for each °F comes from Midea's own F→C table, not arithmetic
+    // (2026-11-30; empirically derived for our midea use_fahrenheit fork, project_midea_fahrenheit):
+    // 0.5 °C per °F from 60°F = 16.0 with +0.5 catch-ups at 72→73 and 81→82. (°F−32)/1.8 matches it
+    // at 64–86°F but is 0.5 low at 60–63 (60°F = 15.5 vs 16.0). ⚠️ Furrion heat is verified only at
+    // 69°F (both agree); first 60°F setback night = check (g1 CS 17 should start ≈1 min).
+    static const uint8_t MIDEA_F_TO_HALF_C[] = {   // index = °F − 60, value = 2 × °C
+        32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,   // 60–72
+        46, 47, 48, 49, 50, 51, 52, 53, 54,                   // 73–81
+        56, 57, 58, 59, 60};                                  // 82–86
+    static_assert(sizeof(MIDEA_F_TO_HALF_C) == FURRION_MAX_TEMP_F - FURRION_MIN_TEMP_F + 1,
+                  "Midea F→C table must cover the F-protocol range");
+    int half_c = MIDEA_F_TO_HALF_C[tf - FURRION_MIN_TEMP_F];   // unit setpoint in 0.5 °C steps
+    // floor (positive): 60–86°F → 16–30. tf is clamped to the unit's F range, so below-floor
+    // (extended) targets anchor on the unit's 60°F setpoint (16).
     return half_c / 2;
   }
   return std::max(FURRION_MIN_TEMP_C, std::min(FURRION_MAX_TEMP_C, rounded));
@@ -1987,7 +1995,7 @@ int FurrionChillCube::compute_gear_cs_(bool is_heat, int gear) {
 // keep it inside CS 15-30. That range was never a unit limit (it was the Phase 5 test input's
 // range); the CS byte carries 6 bits and out-of-15-30 values are honored (Midea U-shaped tests;
 // see transmit_cs_update_). The shift broke the gear deltas: heat 60-63°F sent g1/g2/g3 =
-// 19/18/15 at every SP, g1 +2..+4 °C over the unit's setpoint → no start from idle (setback
+// 19/18/15 at every SP, g1 +2..+3 °C over the unit's setpoint → no start from idle (setback
 // nights 11-06/07/28); cool shifted DOWN at SP ≥ 28 °C. The SP itself stays in the unit's
 // native range (compute_setpoint_c_), so CS = anchor + offset spans 0..45 (offsets are
 // validated to ±15) — always inside the 6-bit field. Used for active-gear CS and quirk

@@ -514,7 +514,7 @@ CONFIG_SCHEMA = cv.All(
             # unit's own display shows. Gear-CS math anchors on the unit's
             # internal target (furrion_setpoint_c_): the °C-rounded HA target,
             # except F-protocol heat = the unit's floored 0.5 °C setpoint
-            # (15 at ≤60°F), see compute_setpoint_c_().
+            # (Midea F→C table), see compute_setpoint_c_().
             cv.Optional(CONF_USE_FAHRENHEIT, default=True): cv.boolean,
             # Bench test harness: when true, loop() is inert and the unit is driven only by the
             # test_* hooks (from a YAML sequencer). Production controller suspended. Default false.

@@ -358,7 +358,7 @@ class FurrionChillCube : public climate::Climate, public Component {
   float get_active_ir_target_();
   void seed_last_tx_target_f_();   // sync last_tx_target_f_ to the active target (boot restore)
   int compute_gear_cs_(bool is_heat, int gear);   // CS for a gear from its configured offset
-  int gear_cs_with_clamp_(bool is_heat, int offset);  // SP+offset with the 15-30 group boundary shift
+  int gear_cs_with_clamp_(bool is_heat, int offset);  // SP + offset (no range shift since 2026-11-30)
   void set_gear_offset_(bool is_heat, int gear, int cs_offset, int fan);  // codegen: register a gear
   void build_ladders_();                          // build modulation up/dn trips from spacing (setup)
   void compute_cold_start_floors_();              // derive OFF-start floor from the -1 quirks (setup)

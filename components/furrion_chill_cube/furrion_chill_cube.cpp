@@ -738,8 +738,9 @@ void FurrionChillCube::transmit_cs_update_() {
   // CS temperature — transmitted raw. Empirically the Furrion accepts
   // out-of-nominal-range values and treats them as stronger signals in
   // the same direction (tested on similar Midea units up to 55-95°F).
-  // Gear 0 uses setpoint±5 which can land at CS=11 (setpoint 16°C cool)
-  // or CS=35 (setpoint 30°C heat); both are transmitted unmodified.
+  // Every CS is setpoint + gear offset with no range shift (2026-11-30): e.g. heat g3 /
+  // OFF→1 via at the F-protocol 60°F anchor (15) = CS 12, cool idle at 16 = CS 11, heat
+  // idle at 30 = CS 35 — all transmitted unmodified (offsets ±15 keep CS in 0..45 < 64).
   message[2] = (uint8_t)current_cs_;
 
   // Feature flags: always CS_ENABLED + CS_DATA. The value-bearing frame is the
@@ -1862,7 +1863,12 @@ int FurrionChillCube::compute_setpoint_c_(bool is_heat) {
     int tf = (int) roundf(target_c * 1.8f + 32.0f);
     tf = std::max(FURRION_MIN_TEMP_F, std::min(FURRION_MAX_TEMP_F, tf));
     int half_c = (int) roundf((tf - 32) / 1.8f * 2.0f);   // unit setpoint in 0.5 °C steps
-    rounded = half_c / 2;                                  // floor (positive)
+    // floor (positive). tf is already clamped to the unit's F range, so this is already the
+    // unit's own heat anchor: 60–86°F → 15–30. NOT re-clamped to FURRION_MIN_TEMP_C (16, the
+    // C-protocol floor): the F floor 60°F is held as 15.5 °C and heats as 15, so below-floor
+    // (extended) targets anchor on 15 in F mode. Re-clamping to 16 put every heat CS 1 °C
+    // above the unit's setpoint at ≤60°F (2026-11-30).
+    return half_c / 2;
   }
   return std::max(FURRION_MIN_TEMP_C, std::min(FURRION_MAX_TEMP_C, rounded));
 }
@@ -1967,47 +1973,28 @@ int FurrionChillCube::get_effective_fan_mode_() {
 }
 
 int FurrionChillCube::compute_gear_cs_(bool is_heat, int gear) {
-  // CS for a gear = setpoint anchor + the gear's configured offset, run through the group
-  // boundary clamp (gear_cs_with_clamp_) that keeps the ACTIVE ladder inside the Furrion's
-  // 15-30 CS range at extreme setpoints. Gear 0 (idle) is the raw, unclamped "stop compressor"
-  // signal (SP-5 cool / SP+5 heat) — at boundary setpoints it reaches CS=11 or CS=35, sent raw
-  // on the assumption the Furrion treats out-of-range CS as a stronger nearest-in-range value
-  // (verified on a Midea at 55-95°F; low-risk here given symmetric protocol behavior).
+  // CS for a gear = the unit's own setpoint anchor + the gear's configured offset, at EVERY
+  // setpoint (gear_cs_with_clamp_). Gear 0 (idle) is the same SP + offs[0] "stop compressor"
+  // signal (SP-5 cool / SP+5 heat).
   const int *offs = is_heat ? heat_gear_offset_ : cool_gear_offset_;
   if (gear <= 0 || gear >= MAX_GEARS) {
-    return furrion_setpoint_c_ + offs[0];   // gear 0 (idle): raw, unclamped
+    return furrion_setpoint_c_ + offs[0];   // gear 0 (idle)
   }
   return gear_cs_with_clamp_(is_heat, offs[gear]);
 }
 
-// SP + offset, shifted so the whole ACTIVE-gear span (offsets of gears 1..max) stays inside
-// [15,30]. The shift preserves inter-gear spacing; a floor keeps the lowest active gear above
-// the raw idle CS so it can't collapse into a "stop while reporting cooling". Reproduces the old
-// per-mode cool_cs_/heat clamp in the realistic setpoint band (only differs at absurd extremes
-// ≥29°C where the unit is never run). Used for active-gear CS and quirk via-CS alike.
+// SP + offset — NO range shift (2026-11-30). The old version shifted the whole active ladder to
+// keep it inside CS 15-30. That range was never a unit limit (it was the Phase 5 test input's
+// range); the CS byte carries 6 bits and out-of-15-30 values are honored (Midea U-shaped tests;
+// see transmit_cs_update_). The shift broke the gear deltas: heat 60-63°F sent g1/g2/g3 =
+// 19/18/15 at every SP, g1 +2..+4 °C over the unit's setpoint → no start from idle (setback
+// nights 11-06/07/28); cool shifted DOWN at SP ≥ 28 °C. The SP itself stays in the unit's
+// native range (compute_setpoint_c_), so CS = anchor + offset spans 0..45 (offsets are
+// validated to ±15) — always inside the 6-bit field. Used for active-gear CS and quirk
+// via-CS alike. is_heat kept for the call sites' signature.
 int FurrionChillCube::gear_cs_with_clamp_(bool is_heat, int offset) {
-  const int *offs = is_heat ? heat_gear_offset_ : cool_gear_offset_;
-  int max_gear = is_heat ? heat_max_gear_ : cool_max_gear_;
-  int min_a = offs[1], max_a = offs[1];      // min/max offset across active gears 1..max_gear
-  for (int g = 2; g <= max_gear && g < MAX_GEARS; g++) {
-    if (offs[g] < min_a) min_a = offs[g];
-    if (offs[g] > max_a) max_a = offs[g];
-  }
-  int lo = furrion_setpoint_c_ + min_a;
-  int hi = furrion_setpoint_c_ + max_a;
-  int shift = (lo < 15) ? (15 - lo) : (hi > 30) ? (30 - hi) : 0;
-  // Keep the shift from dragging an active gear onto the raw idle CS (SP+offs[0]). Direction
-  // depends on which side idle sits: cool idle is BELOW active gears (floor a downward shift so
-  // the lowest active stays ≥1 above idle — mirrors old cool_cs_ "cap at -2"); heat idle is
-  // ABOVE (ceil an upward shift so the highest active stays ≥1 below idle — never binds in range).
-  if (offs[0] < min_a) {
-    int floor = offs[0] - min_a + 1;     // negative
-    if (shift < floor) shift = floor;
-  } else if (offs[0] > max_a) {
-    int ceil = offs[0] - max_a - 1;      // positive
-    if (shift > ceil) shift = ceil;
-  }
-  return furrion_setpoint_c_ + offset + shift;
+  (void) is_heat;
+  return furrion_setpoint_c_ + offset;
 }
 
 // Set + transmit a CS with no fan consideration. Since 2026-09-05 the gear-change sites use

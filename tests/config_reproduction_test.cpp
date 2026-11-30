@@ -93,7 +93,7 @@ int main() {
           "60F heat ladder %d/%d/%d", new_gear_cs(true,1,sp), new_gear_cs(true,2,sp), new_gear_cs(true,3,sp));
     CHECK(gear_cs_with_clamp(true, -3, sp) == 13, "60F heat OFF->1 via(-3) = %d", gear_cs_with_clamp(true,-3,sp));
   }
-  // Table == arithmetic half-°C at 64-86°F (the range the 2026-10-16 heat anchor was verified in)
+  // Table == arithmetic half-°C at 64-86°F (the pre-table anchor there is unchanged; heat verified live only at 69°F)
   for (int f = 64; f <= 86; f++)
     CHECK(compute_setpoint_c(f2c(f), true, true) == (int) roundf((f - 32) / 1.8f * 2.0f) / 2,
           "table vs arithmetic differ at %dF", f);
